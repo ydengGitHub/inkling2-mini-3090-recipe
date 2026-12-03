@@ -28,6 +28,7 @@ from vllm.models.inkling2.nvidia.ops.norm import qr_clip_rel_tokens, rsqrt
 from vllm.triton_utils import tl, triton
 
 from .e4m3 import e4m3_encode
+from .kv_v4 import v4_store
 
 
 @triton.jit
@@ -556,6 +557,7 @@ def _attn_prologue_kernel(
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
     FUSE_QR: tl.constexpr,
+    V4: tl.constexpr = False,
 ):
     tl.extra.cuda.gdc_wait()
     # The decode attention kernel prefetches cached keys meanwhile.
@@ -637,6 +639,7 @@ def _attn_prologue_kernel(
             D,
             DYNAMIC,
             BT,
+            V4,
         )
 
 
@@ -748,6 +751,7 @@ def _kv_conv_tile(
     D: tl.constexpr,
     DYNAMIC: tl.constexpr,
     BT: tl.constexpr,
+    V4: tl.constexpr = False,
 ):
     toff = tl.program_id(0) * BT + tl.arange(0, BT)
     head = tl.program_id(1)
@@ -813,7 +817,19 @@ def _kv_conv_tile(
         + head * stride_kv_h
         + d_idx[None, :]
     )
-    if cache.dtype.element_ty == tl.uint8:
+    if V4:
+        # TURBOQUANT=1 recipe experiment: E4M3 K, 4-bit V with per-row fp16 scale/zero (patches/kv_v4.py)
+        if is_v:
+            row = (
+                cache
+                + (safe // kv_block_size) * stride_kv_blk
+                + (safe % kv_block_size) * stride_kv_n
+                + head * stride_kv_h
+            )
+            v4_store(row, y, kv_slot >= 0, D)
+        else:
+            tl.store(dst, e4m3_encode(y), mask=(kv_slot >= 0)[:, None])
+    elif cache.dtype.element_ty == tl.uint8:
         # sm8x recipe patch: unit-scale E4M3 KV encoded in software (patches/e4m3.py, bit-exact vs torch/cvt)
         tl.store(dst, e4m3_encode(y), mask=(kv_slot >= 0)[:, None])
     else:
@@ -887,6 +903,8 @@ def attention_prologue(
     """
     num_tokens = kv_slot_mapping.shape[0]
     num_heads, head_dim = key_cache.shape[2:]
+    # TURBOQUANT=1: the V view of a 4-bit-V row is narrower than the head (patches/kv_v4.py)
+    v4 = value_cache.dtype == torch.uint8 and value_cache.shape[3] != head_dim
     num_q_heads, d_rel = r.shape[1:]
     extent = rel_proj.shape[2] - _SHIFT_PAD
     assert rel_proj.shape[:2] == (8, d_rel + 1)
@@ -985,6 +1003,7 @@ def attention_prologue(
         BLOCK_E=block_e,
         QR_TOKENS=triton.cdiv(block_t, num_heads),
         FUSE_QR=not qr_tokens,
+        V4=v4,
         num_warps=4,
         enable_fp_fusion=False,
         launch_pdl=True,

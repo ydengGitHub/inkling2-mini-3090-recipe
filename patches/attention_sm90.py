@@ -14,6 +14,7 @@ of the rows' visible range, so a split count that depends only on the batch
 holds for every replay of a CUDA graph.
 """
 
+import math
 import os
 
 import torch
@@ -21,6 +22,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from .e4m3 import e4m3_decode
+from .kv_v4 import v4_load
 
 # Opt-in (recipe experiment): key blocks wholly past the relative extent skip the bias and masks.
 _FAR = os.environ.get("INKLING2_FAR_ATTN", "0") == "1"
@@ -42,13 +44,14 @@ def _sigmoid(x):
 
 
 @triton.jit
-def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
+def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr, ALIGN: tl.constexpr = 0):
     # sm8x recipe patch: E4M3 decoded in software (patches/e4m3.py, bit-exact vs cvt.rn.f16x2.e4m3x2, which needs
     # sm_89+). The cache arrives as uint8 on sm8x. Each E4M3 pair is loaded once, as before.
+    # ALIGN: byte alignment of every row offset (0 = D, the plain E4M3 row; TURBOQUANT=1 rows are narrower).
     half = tl.arange(0, D // 2)
     pair = tl.load(
         ptr.to(tl.pointer_type(tl.uint16))
-        + tl.multiple_of(offsets // 2, D // 2)[:, None]
+        + tl.multiple_of(offsets // 2, (ALIGN if ALIGN else D) // 2)[:, None]
         + half[None, :],
         mask=mask[:, None],
         other=0,
@@ -98,6 +101,8 @@ def _rel_attention_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     FAR: tl.constexpr = False,
+    V4: tl.constexpr = False,
+    ALIGN: tl.constexpr = 0,
 ):
     TOKENS: tl.constexpr = BLOCK_M // G
     E_PAD: tl.constexpr = E + 256
@@ -164,7 +169,7 @@ def _rel_attention_kernel(
             page = tl.load(block_table + keys // PAGE)
             kv_ptrs = page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
             if K.dtype.element_ty.primitive_bitwidth == 8:
-                k = _load_fp8_kv(K, kv_ptrs, keys < seqlen_k, q.dtype, D).T
+                k = _load_fp8_kv(K, kv_ptrs, keys < seqlen_k, q.dtype, D, ALIGN).T
             else:
                 k = tl.load(K + kv_ptrs[None, :] + offs_d[:, None])
             s = tl.dot(q, k) * qk_scale
@@ -172,8 +177,10 @@ def _rel_attention_kernel(
             alpha = tl.exp2(m_i - m_new)
             p = tl.exp2(s - m_new[:, None])
             l_i = l_i * alpha + tl.sum(p, 1)
-            if V.dtype.element_ty.primitive_bitwidth == 8:
-                v = _load_fp8_kv(V, kv_ptrs, keys < seqlen_k, q.dtype, D)
+            if V4:
+                v = v4_load(V, kv_ptrs, keys < seqlen_k, q.dtype, D)
+            elif V.dtype.element_ty.primitive_bitwidth == 8:
+                v = _load_fp8_kv(V, kv_ptrs, keys < seqlen_k, q.dtype, D, ALIGN)
             else:
                 v = tl.load(V + kv_ptrs[:, None] + offs_d[None, :])
             acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
@@ -187,7 +194,7 @@ def _rel_attention_kernel(
             page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
         )
         if K.dtype.element_ty.primitive_bitwidth == 8:
-            k = _load_fp8_kv(K, kv_ptrs, key_valid, q.dtype, D).T
+            k = _load_fp8_kv(K, kv_ptrs, key_valid, q.dtype, D, ALIGN).T
         else:
             k = tl.load(
                 K + kv_ptrs[None, :] + offs_d[:, None],
@@ -209,8 +216,10 @@ def _rel_attention_kernel(
         alpha = tl.exp2(m_i - m_safe)
         p = tl.exp2(s - m_safe[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        if V.dtype.element_ty.primitive_bitwidth == 8:
-            v = _load_fp8_kv(V, kv_ptrs, key_valid, q.dtype, D)
+        if V4:
+            v = v4_load(V, kv_ptrs, key_valid, q.dtype, D)
+        elif V.dtype.element_ty.primitive_bitwidth == 8:
+            v = _load_fp8_kv(V, kv_ptrs, key_valid, q.dtype, D, ALIGN)
         else:
             v = tl.load(
                 V + kv_ptrs[:, None] + offs_d[None, :],
@@ -298,6 +307,12 @@ def rel_attention(
     page, num_kv_heads = key_cache.shape[1:3]
     group = num_heads // num_kv_heads
     assert key_cache.stride() == value_cache.stride() and key_cache.stride(3) == 1
+    # TURBOQUANT=1: E4M3 K and a narrower 4-bit-V view of one row (patches/kv_v4.py)
+    v4 = value_cache.dtype == torch.uint8 and value_cache.shape[3] != head_dim
+    align = 0
+    if key_cache.element_size() == 1:
+        align = math.gcd(head_dim, *key_cache.stride()[:3])
+        align = 0 if align == head_dim else align & -align
     assert q.stride(2) == 1
     assert mode != MODE_GATED or num_splits == 1
     draft = rel_logits is None
@@ -369,4 +384,6 @@ def rel_attention(
         num_warps=8 if block_m >= 128 else 4,
         num_stages=2,
         FAR=_FAR,
+        V4=v4,
+        ALIGN=align,
     )

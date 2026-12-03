@@ -77,9 +77,15 @@ from .ops.attention_sm90 import MODE_OUT_LSE, MODE_PARTIAL, rel_attention
 from .ops.linear import linear
 from .ops.w8_gemm import W8 as _W8, get_w8 as _get_w8, w8_linear as _w8_linear
 from .ops.sconv import attention_prologue, shift_rel_proj
+from .ops.kv_v4 import V4_HEAD, V4_ROW
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
 logger = init_logger(__name__)
+
+# TURBOQUANT=1 recipe experiment (launch/serve.sh, default off): E4M3 K + 4-bit V rows, see patches/kv_v4.py.
+_KV_V4 = os.environ.get("VLLM_INKLING_KV_V4", "0") == "1"
+# Keep the local (sliding-window, bounded) layers on plain E4M3, like vLLM's --kv-cache-dtype-skip-layers.
+_KV_V4_SKIP_LOCAL = os.environ.get("VLLM_INKLING_KV_V4_SKIP_LOCAL", "0") == "1"
 
 # sm8x split-KV prefill overlay.  S=0 (or 1) keeps the shipped path, S>1
 # splits the KV of full-attention prefill launches S ways.  See the module
@@ -220,6 +226,19 @@ def _kv_cache_layer_config(
             vllm_config.cache_config.cache_dtype, vllm_config.model_config
         ),
     )
+    if _KV_V4 and not (_KV_V4_SKIP_LOCAL and sliding_window is not None):
+        # One V4_ROW-byte row per slot-head: E4M3 K (head_size bytes), then the 4-bit V codes, scale and zero
+        # (head_size_v bytes). The page takes the fewest scheduler blocks that reach the bf16 page of the
+        # short-conv layers, so attention pages stay the largest and only the bounded conv/draft pages are
+        # padded (192 tokens per page at D=128).
+        block = vllm_config.cache_config.block_size
+        spec = AttentionSpec(
+            block_size=block * -(-4 * head_dim // V4_ROW),
+            num_kv_heads=num_kv_heads,
+            head_size=head_dim,
+            head_size_v=V4_ROW - head_dim,
+            dtype=torch.uint8,
+        )
     if sliding_window is not None:
         return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
     return FullAttentionManager.layer_config(spec)
@@ -396,6 +415,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
         self.fp8_kv = cache_dtype in ("fp8", "fp8_e4m3")
+        if _KV_V4 and not (self.fp8_soft and self.fp8_kv and self.head_dim == V4_HEAD):
+            raise ValueError(
+                "VLLM_INKLING_KV_V4=1 needs --kv-cache-dtype fp8 on sm8x and head_dim "
+                f"{V4_HEAD} (got {cache_dtype}, head_dim {self.head_dim})"
+            )
         if cache_dtype == "float16" and vllm_config.speculative_config is not None:
             raise ValueError("Inkling2 FP16 KV requires speculative decoding disabled")
         self.kv_cache = torch.tensor([])
@@ -466,7 +490,12 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if self.fp8_kv:
             # Every loop pass owns byte storage containing unit-scale E4M3 KV.
             kv_cache = kv_cache.view(torch.uint8 if self.fp8_soft else torch.float8_e4m3fn)
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
+        if kv_cache.shape[-1] == V4_ROW:
+            # TURBOQUANT=1 layer: E4M3 K in [0, D), then the 4-bit V codes, scale and zero (patches/kv_v4.py).
+            rows = kv_cache.transpose(1, 2)
+            key_cache, value_cache = rows[..., : self.head_dim], rows[..., self.head_dim :]
+        else:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
         return (
             canonicalize_singleton_dim_strides(key_cache),
             canonicalize_singleton_dim_strides(value_cache),

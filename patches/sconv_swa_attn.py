@@ -51,6 +51,8 @@ _K, _V, _ATTN, _MLP = 0, 1, 2, 3
 # the conv reads cached taps only for the first W-1 tokens of a step, so a step needs real blocks only for its
 # tail (the window, drafts in flight, one prefix-hit alignment); the rest of a prefill chunk maps to the null block.
 _SCONV_TAIL = os.environ.get("VLLM_SCONV_TAIL", "0") == "1"
+# TURBOQUANT=1 (patches/kv_v4.py): Inkling2 attention pages hold 3 scheduler blocks (192 tokens at D=128).
+_KV_V4 = os.environ.get("VLLM_INKLING_KV_V4", "0") == "1"
 
 
 class SconvStateManager(DFlashSlidingWindowManager):
@@ -252,7 +254,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
                 # prefix hits align to the scheduler block (LCM of all groups): with FP8 KV the attention blocks
                 # hold twice the tokens per page (128 instead of 64), so the tail must cover 2 blocks
                 hit_alignment_tokens=vllm_config.cache_config.block_size
-                * (2 if str(vllm_config.cache_config.cache_dtype).startswith("fp8") else 1),
+                * (3 if _KV_V4 else 2 if str(vllm_config.cache_config.cache_dtype).startswith("fp8") else 1),
             )
         return SlidingWindowManager.layer_config(
             spec, sliding_window=self.sliding_window
