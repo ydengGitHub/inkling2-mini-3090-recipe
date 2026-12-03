@@ -66,6 +66,11 @@ must reproduce first, otherwise no regression or pass is claimed.
 | logits | mean KLD ≤ 0.02 nats/token and top-1 agreement ≥ 0.97, teacher-forced on fixed long prompts |
 | recipe tests | `tests/api_smoke.py` passes; `tests/mmlu_letters.py --workers 1` within ±3 correct; exact needles at 5% and 90% depth; temp-0 repeat determinism within each arm |
 | task replay | 4/4 frozen A/B tasks pass their original deterministic oracles at 2–3 concurrent slots |
+| long-prompt concurrency (required; owner 2026-12-03) | 1, 2 and 3 simultaneous ~100k and ~128k-token prompts, SPEC_SCHED on, one needle per stream, at max-model-len 128k with 3 sequences on both arms. Pass: 3×~128k all running together with 0 preemptions; aggregate decode, counted only while every stream decodes, ≥ 1.3× the single-stream value; no needle lost that FP8 found |
+
+The long-prompt leg exists because the earlier concurrency figures used 132- and 5.4k-token prompts only. The FP8
+pool is about 272k tokens, so only 2×128k fit today. This k8v4-class layout is expected to hold about 330–348k, which is
+short of 3×128k, so the leg is expected to fail until 4-bit keys land. Recording that failure is the point.
 
 If the logit or task gates fail with every layer quantized, rerun once with `TURBOQUANT_SKIP_LOCAL=1`. If that also
 fails, stop. 4-bit keys (Lloyd-Max with a Hadamard-rotated q, about 1.9×) are a separate, larger change.
